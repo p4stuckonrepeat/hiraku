@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reading Glasses
 // @namespace    local
-// @version      2.1.0
+// @version      2.2.0
 // @description  board reader
 // @match        https://*.chess.com/*
 // @run-at       document-idle
@@ -11,10 +11,9 @@
 (function () {
   'use strict';
 
-  // ---------- constants ----------
   const DEPTH = 9;
   const MAX_NODES = 1_500_000;
-  const PM_DEPTH = 6;       // shallow probe for his predicted move
+  const PM_DEPTH = 6;
   const PM_MAX_NODES = 300_000;
 
   const VAL = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
@@ -30,7 +29,6 @@
   const opp = c => (c === 'w' ? 'b' : 'w');
   const boardKey = (b, s, ep, cast) => b.map(x => (x ? x.c + x.p : '.')).join('') + s + (ep ?? '-') + (cast ?? '-');
 
-  // ---------- move generation ----------
   function genMoves(state) {
     const { b, side, ep, castle } = state;
     const moves = [];
@@ -170,7 +168,6 @@
     return { b: nb, side: opp(p.c), ep: nEp, castle: nCastle };
   }
 
-  // ---------- evaluation ----------
   function evaluate(state, oppModel) {
     const b = state.b, side = state.side;
     let score = 0;
@@ -184,7 +181,6 @@
     return score;
   }
 
-  // ---------- engine ----------
   class Engine {
     constructor(depth, maxNodes) {
       this.depth = depth;
@@ -205,7 +201,7 @@
       if (hit !== undefined) return hit;
       const moves = genMoves(state);
       if (!moves.length) return inCheck(state.b, state.side) ? -30000 + ply : 0;
-      const ks = new Set((this.killers[ply] || []).map(this.moveKey.bind(this)));
+      const ks = new Set((this.killers[ply] || []).map(m => this.moveKey(m)));
       moves.sort((a, c) => {
         if (a.cap && !c.cap) return -1;
         if (!a.cap && c.cap) return 1;
@@ -254,7 +250,6 @@
     }
   }
 
-  // ---------- opponent model ----------
   class OpponentModel {
     constructor() {
       this.w = { tactical: 1.0, endgame: 1.0 };
@@ -288,7 +283,6 @@
     }
   }
 
-  // ---------- humanizer (blitz, fixed) ----------
   function thinkTime({ isForced, ply, model }) {
     if (isForced) return 90 + Math.random() * 120;
     if (ply < 10) return 180 + Math.random() * 420;
@@ -316,11 +310,10 @@
     el.dispatchEvent(new MouseEvent('click',         { ...base, clientX: x, clientY: y, buttons: 0 }));
   }
 
-  // ---------- overlay ----------
   const overlay = {
     svg: null, board: null,
     attach() {
-      const board = document.querySelector('.board, wc-board, chess-board, .board-layout-chessboard');
+      const board = document.querySelector('.board, wc-board, chess-board, wc-chess-board, .board-layout-chessboard');
       if (!board) return false;
       if (this.board === board && this.svg && this.svg.isConnected && board.contains(this.svg)) return true;
       const cs = getComputedStyle(board);
@@ -377,43 +370,117 @@
     }
   };
 
-  // ---------- chess.com reader ----------
-  function readBoard() {
-    const pieces = document.querySelectorAll('.board .piece, wc-board .piece, chess-board .piece');
-    if (!pieces.length) return null;
-    const b = Array(64).fill(null);
-    let n = 0;
-    for (const el of pieces) {
-      const cl = (el.className || '').split(/\s+/);
-      const sqc = cl.find(c => /^square-\d+$/.test(c));
-      const pcc = cl.find(c => /^[wb][prnbqk]$/.test(c));
-      if (sqc && pcc) { b[+sqc.split('-')[1]] = { p: pcc[1], c: pcc[0] }; n++; }
+  // ---------- chess.com reader (multi-selector, self-diagnosing) ----------
+  const PIECE_SELECTORS = [
+    '.board .piece',
+    'wc-board .piece',
+    'chess-board .piece',
+    'wc-chess-board .piece',
+    '[class*="board"] [class*="piece"]',
+    '[data-piece]',
+    'piece'
+  ];
+  const BOARD_SELECTORS = [
+    '.board', 'wc-board', 'chess-board', 'wc-chess-board',
+    '[class*="board-layout-chessboard"]', '[class*="board"]'
+  ];
+
+  let matchedPieceSel = null;
+  let diagFired = false;
+
+  function readPieces() {
+    for (const sel of PIECE_SELECTORS) {
+      const nodes = document.querySelectorAll(sel);
+      if (!nodes.length) continue;
+      const b = Array(64).fill(null);
+      let n = 0;
+      for (const el of nodes) {
+        const clsRaw = el.getAttribute('class') || '';
+        const cl = clsRaw.split(/\s+/);
+        let sqIdx = -1, pcCode = null;
+        for (const c of cl) {
+          let m = c.match(/^square-(\d+)$/); if (m) sqIdx = +m[1];
+          m = c.match(/^([wb])([prnbqk])$/); if (m) pcCode = m[1] + m[2];
+        }
+        const dp = el.getAttribute('data-piece');
+        if (dp && /^[wb][prnbqk]$/.test(dp)) pcCode = dp;
+        if (sqIdx < 0 && el.parentElement) {
+          const pcl = (el.parentElement.getAttribute('class') || '').split(/\s+/);
+          for (const c of pcl) { const m = c.match(/^square-(\d+)$/); if (m) { sqIdx = +m[1]; break; } }
+        }
+        if (sqIdx < 0) {
+          const t = el.style?.transform || el.getAttribute('style') || '';
+          const m = t.match(/translate(?:3d)?\(([\d.]+)px,\s*([\d.]+)px/);
+          if (m) {
+            const f = Math.round(parseFloat(m[1]) / 12.5);
+            const r = Math.round(parseFloat(m[2]) / 12.5);
+            if (f >= 0 && f < 8 && r >= 0 && r < 8) sqIdx = r * 8 + f;
+          }
+        }
+        if (sqIdx >= 0 && sqIdx < 64 && pcCode) {
+          b[sqIdx] = { p: pcCode[1], c: pcCode[0] };
+          n++;
+        }
+      }
+      if (n >= 8) {
+        matchedPieceSel = sel;
+        return b;
+      }
     }
-    if (n < 8) return null;
-    const side = readSide() || 'w';
-    const ply = document.querySelectorAll('.move-list .node, wc-move-list .node, .vertical-move-list .node').length;
-    return { state: { b, side, ep: null, castle: '' }, ply };
-  }
-  function readSide() {
-    const turn = document.querySelector('.clock-player-turn, [class*="clock-player-turn"]');
-    if (!turn) return null;
-    const cl = (turn.className || '') + ' ' + [...turn.querySelectorAll('*')].map(x => x.className || '').join(' ');
-    if (/clock-white/.test(cl) && !/clock-black/.test(turn.className)) return 'w';
-    if (/clock-black/.test(cl) && !/clock-white/.test(turn.className)) return 'b';
     return null;
   }
-  function squareEl(sq) {
-    return document.querySelector(`.board .piece.square-${sq}, wc-board .piece.square-${sq}, .board .square-${sq}, wc-board .square-${sq}`);
+
+  function readSide() {
+    const sels = [
+      '.clock-player-turn',
+      '[class*="clock-player-turn"]',
+      '[class*="clock"][class*="turn"]',
+      '.clock-white.clock-player-turn',
+      '.clock-black.clock-player-turn'
+    ];
+    for (const sel of sels) {
+      const turn = document.querySelector(sel);
+      if (!turn) continue;
+      const own = turn.className || '';
+      const cl = own + ' ' + [...turn.querySelectorAll('*')].map(x => x.className || '').join(' ');
+      if (/clock-white/.test(cl) && !/clock-black/.test(own)) return 'w';
+      if (/clock-black/.test(cl) && !/clock-white/.test(own)) return 'b';
+    }
+    return null;
   }
+
+  function readBoard() {
+    const pieces = readPieces();
+    if (!pieces) return null;
+    const side = readSide() || 'w';
+    const ply = document.querySelectorAll('.move-list .node, wc-move-list .node, .vertical-move-list .node, [class*="move-list"] [class*="node"]').length;
+    return { state: { b: pieces, side, ep: null, castle: '' }, ply };
+  }
+
+  function squareEl(sq) {
+    const sels = [
+      `.board .piece.square-${sq}`,
+      `wc-board .piece.square-${sq}`,
+      `chess-board .piece.square-${sq}`,
+      `wc-chess-board .piece.square-${sq}`,
+      `[class*="board"] .piece.square-${sq}`,
+      `[class*="board"] .square-${sq}`,
+      `.square-${sq}`
+    ];
+    for (const s of sels) { const el = document.querySelector(s); if (el) return el; }
+    return null;
+  }
+
   function detectOurSide() {
     const bc = document.body.className || '';
     if (/playing-black|orientation-black|black-at-bottom/.test(bc)) return 'b';
-    const bd = document.querySelector('.board, wc-board');
-    if (bd && /flipped|orientation-black/.test(bd.className || '')) return 'b';
+    for (const s of BOARD_SELECTORS) {
+      const el = document.querySelector(s);
+      if (el && /flipped|orientation-black/.test(el.className || '')) return 'b';
+    }
     return 'w';
   }
 
-  // ---------- main loop ----------
   let us = detectOurSide();
   const model = new OpponentModel();
   const engine = new Engine(DEPTH, MAX_NODES);
@@ -431,7 +498,15 @@
 
   function tick() {
     const snap = readBoard();
-    if (!snap) { overlay.clear(); return; }
+    if (!snap) {
+      if (!diagFired && document.querySelectorAll('piece, [class*="piece"], [data-piece]').length > 0) {
+        diagFired = true;
+        const first = document.querySelector('piece, [class*="piece"], [data-piece]');
+        console.log('[hiraku] board read failed. matched piece sel:', matchedPieceSel, 'first el:', first?.outerHTML?.slice(0, 200));
+      }
+      overlay.clear();
+      return;
+    }
 
     const detectedUs = detectOurSide();
     if (detectedUs !== us) {
@@ -469,9 +544,7 @@
       if (ourCastleRights.K) c += us === 'w' ? 'K' : 'k';
       if (ourCastleRights.A) c += us === 'w' ? 'Q' : 'q';
       snap.state.castle = c;
-    }
 
-    if (snap.state.side === us) {
       premoveTimers.forEach(clearTimeout);
       premoveTimers = [];
       if (Date.now() - lastPlayTs < PLAY_COOLDOWN) return;
@@ -485,61 +558,4 @@
       overlay.attach();
       overlay.clear();
       feedModel(snap);
-      doPremove(snap);
-    }
-  }
-
-  function feedModel(snap) {
-    probe.oppModel = model;
-    const moves = genMoves(snap.state);
-    let bestScore = -Infinity;
-    for (const m of moves) {
-      const child = applyMove(snap.state, m);
-      const s = -probe.search(child, 3, -Infinity, Infinity, 1);
-      if (s > bestScore) bestScore = s;
-    }
-    model.observe({ elapsedMs: hisElapsed, hisBestScore: bestScore, ply: snap.ply });
-  }
-
-  function playOurTurn(snap) {
-    const result = engine.bestMove(snap.state, model);
-    if (!result || !result.top.length) return;
-    const chosen = maybeDropSecond(result.top);
-    const legal = genMoves(snap.state);
-    const forced = legal.length === 1 ||
-      (legal.length === 2 && legal[0].from === legal[1].from && legal[0].to === legal[1].to);
-    overlay.arrow(chosen.move.from, chosen.move.to, '#57d06b');
-    if (result.top[1]) overlay.arrow(result.top[1].move.from, result.top[1].move.to, '#57d06b55', { dashed: true });
-    const t = thinkTime({ isForced: forced, ply: snap.ply, model });
-    setTimeout(() => {
-      const a = squareEl(chosen.move.from), b = squareEl(chosen.move.to);
-      if (!a || !b) return;
-      humanTap(a);
-      setTimeout(() => humanTap(b), 90 + Math.random() * 70);
-    }, t);
-  }
-
-  function doPremove(snap) {
-    probe.oppModel = model;
-    const hisBest = probe.bestMove(snap.state, model);
-    if (!hisBest || !hisBest.top.length) return;
-    const predicted = hisBest.top[0].move;
-    const after = applyMove(snap.state, predicted);
-    const ours = engine.bestMove(after, model);
-    if (!ours || !ours.top.length) return;
-    const pm = ours.top[0].move;
-    overlay.arrow(pm.from, pm.to, '#f0b040', { dashed: true });
-    const a = squareEl(pm.from), b = squareEl(pm.to);
-    if (!a || !b) return;
-    const t1 = setTimeout(() => {
-      if (readSide() === us) return;
-      humanTap(a);
-      const t2 = setTimeout(() => {
-        if (readSide() === us) return;
-        humanTap(b);
-      }, 100 + Math.random() * 90);
-      premoveTimers.push(t2);
-    }, 170 + Math.random() * 200);
-    premoveTimers.push(t1);
-  }
-})();
+      do
