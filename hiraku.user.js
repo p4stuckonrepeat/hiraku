@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reading Glasses
 // @namespace    local
-// @version      2.0.0
+// @version      2.1.0
 // @description  board reader
 // @match        https://*.chess.com/*
 // @run-at       document-idle
@@ -392,7 +392,7 @@
     if (n < 8) return null;
     const side = readSide() || 'w';
     const ply = document.querySelectorAll('.move-list .node, wc-move-list .node, .vertical-move-list .node').length;
-    return { state: { b, side, ep: null, castle: 'KQkq' }, ply };
+    return { state: { b, side, ep: null, castle: '' }, ply };
   }
   function readSide() {
     const turn = document.querySelector('.clock-player-turn, [class*="clock-player-turn"]');
@@ -414,21 +414,42 @@
   }
 
   // ---------- main loop ----------
-  const us = detectOurSide();
+  let us = detectOurSide();
   const model = new OpponentModel();
   const engine = new Engine(DEPTH, MAX_NODES);
   const probe = new Engine(PM_DEPTH, PM_MAX_NODES);
 
   let lastKey = '';
-  let ourTurn = false;
+  let lastPlayTs = 0;
+  const PLAY_COOLDOWN = 2000;
   let lastSide = null, sideStart = 0, hisElapsed = 0;
+  let premoveTimers = [];
+  let ourCastleRights = { K: true, A: true, H: true };
+  let lastPly = -1;
 
   setInterval(tick, 300);
 
   function tick() {
-    if (ourTurn) return;
     const snap = readBoard();
     if (!snap) { overlay.clear(); return; }
+
+    const detectedUs = detectOurSide();
+    if (detectedUs !== us) {
+      us = detectedUs;
+      lastKey = '';
+      lastPlayTs = 0;
+      lastPly = -1;
+      premoveTimers.forEach(clearTimeout);
+      premoveTimers = [];
+      ourCastleRights = { K: true, A: true, H: true };
+    }
+
+    if (lastPly > 0 && snap.ply === 0) {
+      ourCastleRights = { K: true, A: true, H: true };
+      lastKey = '';
+      lastPlayTs = 0;
+    }
+    lastPly = snap.ply;
 
     if (snap.state.side !== lastSide) {
       if (lastSide !== null && lastSide !== us) hisElapsed = Date.now() - sideStart;
@@ -436,23 +457,39 @@
       sideStart = Date.now();
     }
 
-    const key = boardKey(snap.state.b, snap.state.side, snap.state.ep, snap.state.castle);
-    if (key === lastKey) return;
-    lastKey = key;
-    overlay.attach();
-    overlay.clear();
+    if (snap.state.side === us) {
+      const homeRank = us === 'w' ? 7 : 0;
+      const kingSq = homeRank * 8 + 4;
+      const rookA = homeRank * 8 + 0;
+      const rookH = homeRank * 8 + 7;
+      if (snap.state.b[kingSq]?.p !== 'k' || snap.state.b[kingSq]?.c !== us) ourCastleRights.K = false;
+      if (snap.state.b[rookA]?.p !== 'r' || snap.state.b[rookA]?.c !== us) ourCastleRights.A = false;
+      if (snap.state.b[rookH]?.p !== 'r' || snap.state.b[rookH]?.c !== us) ourCastleRights.H = false;
+      let c = '';
+      if (ourCastleRights.K) c += us === 'w' ? 'K' : 'k';
+      if (ourCastleRights.A) c += us === 'w' ? 'Q' : 'q';
+      snap.state.castle = c;
+    }
 
     if (snap.state.side === us) {
-      ourTurn = true;
+      premoveTimers.forEach(clearTimeout);
+      premoveTimers = [];
+      if (Date.now() - lastPlayTs < PLAY_COOLDOWN) return;
+      lastPlayTs = Date.now();
+      overlay.clear();
       playOurTurn(snap);
     } else {
+      const key = boardKey(snap.state.b, snap.state.side, snap.state.ep, snap.state.castle);
+      if (key === lastKey) return;
+      lastKey = key;
+      overlay.attach();
+      overlay.clear();
       feedModel(snap);
       doPremove(snap);
     }
   }
 
   function feedModel(snap) {
-    // shallow eval of his position to detect blunders
     probe.oppModel = model;
     const moves = genMoves(snap.state);
     let bestScore = -Infinity;
@@ -466,24 +503,19 @@
 
   function playOurTurn(snap) {
     const result = engine.bestMove(snap.state, model);
-    if (!result || !result.top.length) { ourTurn = false; return; }
+    if (!result || !result.top.length) return;
     const chosen = maybeDropSecond(result.top);
     const legal = genMoves(snap.state);
     const forced = legal.length === 1 ||
       (legal.length === 2 && legal[0].from === legal[1].from && legal[0].to === legal[1].to);
-
     overlay.arrow(chosen.move.from, chosen.move.to, '#57d06b');
     if (result.top[1]) overlay.arrow(result.top[1].move.from, result.top[1].move.to, '#57d06b55', { dashed: true });
-
     const t = thinkTime({ isForced: forced, ply: snap.ply, model });
     setTimeout(() => {
       const a = squareEl(chosen.move.from), b = squareEl(chosen.move.to);
-      if (!a || !b) { ourTurn = false; return; }
+      if (!a || !b) return;
       humanTap(a);
-      setTimeout(() => {
-        humanTap(b);
-        setTimeout(() => { overlay.clear(); ourTurn = false; }, 340);
-      }, 90 + Math.random() * 70);
+      setTimeout(() => humanTap(b), 90 + Math.random() * 70);
     }, t);
   }
 
@@ -496,14 +528,18 @@
     const ours = engine.bestMove(after, model);
     if (!ours || !ours.top.length) return;
     const pm = ours.top[0].move;
-
     overlay.arrow(pm.from, pm.to, '#f0b040', { dashed: true });
-
     const a = squareEl(pm.from), b = squareEl(pm.to);
     if (!a || !b) return;
-    setTimeout(() => {
+    const t1 = setTimeout(() => {
+      if (readSide() === us) return;
       humanTap(a);
-      setTimeout(() => humanTap(b), 100 + Math.random() * 90);
+      const t2 = setTimeout(() => {
+        if (readSide() === us) return;
+        humanTap(b);
+      }, 100 + Math.random() * 90);
+      premoveTimers.push(t2);
     }, 170 + Math.random() * 200);
+    premoveTimers.push(t1);
   }
 })();
