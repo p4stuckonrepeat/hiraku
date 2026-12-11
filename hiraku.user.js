@@ -311,3 +311,318 @@
     el.dispatchEvent(new MouseEvent('mouseup',       { ...base, clientX: x, clientY: y, buttons: 0 }));
     el.dispatchEvent(new MouseEvent('click',         { ...base, clientX: x, clientY: y, buttons: 0 }));
   }
+
+  const overlay = {
+    svg: null, board: null,
+    attach() {
+      const board = document.querySelector('.board, wc-board, chess-board, wc-chess-board, .board-layout-chessboard');
+      if (!board) return false;
+      if (this.board === board && this.svg && this.svg.isConnected && board.contains(this.svg)) return true;
+      const cs = getComputedStyle(board);
+      if (cs.position === 'static') board.style.position = 'relative';
+      let svg = board.querySelector('svg.bot-overlay');
+      if (!svg) {
+        svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'bot-overlay');
+        Object.assign(svg.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', pointerEvents: 'none', zIndex: '50' });
+        board.insertBefore(svg, board.firstChild);
+      }
+      this.svg = svg; this.board = board;
+      return true;
+    },
+    isFlipped() {
+      const b = this.board; if (!b) return false;
+      if (/(^|\s)flipped(\s|$)/.test(b.className || '')) return true;
+      if (b.querySelector('.orientation-black')) return true;
+      const w = b.closest('.board-layout-chessboard, .board-wrap, .board');
+      return w ? /flipped|orientation-black/.test(w.className || '') : false;
+    },
+    coord(sq) {
+      const rect = this.board.getBoundingClientRect();
+      const size = rect.width / 8;
+      let f = sq & 7, r = sq >> 3;
+      if (this.isFlipped()) { f = 7 - f; r = 7 - r; }
+      return { x: (f + 0.5) * size, y: (r + 0.5) * size, size };
+    },
+    clear() { if (this.svg) this.svg.innerHTML = ''; },
+    arrow(from, to, color, { dashed = false } = {}) {
+      if (!this.attach()) return;
+      const f = this.coord(from), t = this.coord(to);
+      const ns = 'http://www.w3.org/2000/svg';
+      const id = 'ah' + Math.random().toString(36).slice(2, 9);
+      const defs = document.createElementNS(ns, 'defs');
+      const mk = document.createElementNS(ns, 'marker');
+      mk.setAttribute('id', id); mk.setAttribute('markerWidth', '5'); mk.setAttribute('markerHeight', '5');
+      mk.setAttribute('refX', '3.5'); mk.setAttribute('refY', '2.5'); mk.setAttribute('orient', 'auto');
+      const pg = document.createElementNS(ns, 'polygon');
+      pg.setAttribute('points', '0,0 5,2.5 0,5'); pg.setAttribute('fill', color);
+      mk.appendChild(pg); defs.appendChild(mk); this.svg.appendChild(defs);
+      const dx = t.x - f.x, dy = t.y - f.y, len = Math.hypot(dx, dy) || 1, trim = f.size * 0.42;
+      const x2 = t.x - (dx / len) * trim, y2 = t.y - (dy / len) * trim;
+      const ln = document.createElementNS(ns, 'line');
+      ln.setAttribute('x1', f.x); ln.setAttribute('y1', f.y);
+      ln.setAttribute('x2', x2);   ln.setAttribute('y2', y2);
+      ln.setAttribute('stroke', color);
+      ln.setAttribute('stroke-width', String(Math.max(5, f.size * 0.13)));
+      ln.setAttribute('stroke-linecap', 'round');
+      ln.setAttribute('marker-end', `url(#${id})`);
+      ln.setAttribute('opacity', '0.9');
+      if (dashed) ln.setAttribute('stroke-dasharray', '12 9');
+      this.svg.appendChild(ln);
+    }
+  };
+
+  const PIECE_SELECTORS = [
+    '.board .piece',
+    'wc-board .piece',
+    'chess-board .piece',
+    'wc-chess-board .piece',
+    '[class*="board"] [class*="piece"]'
+  ];
+
+  const BOARD_SELECTORS = [
+    '.board', 'wc-board', 'chess-board', 'wc-chess-board',
+    '[class*="board-layout-chessboard"]'
+  ];
+
+  function readPieces() {
+    for (const sel of PIECE_SELECTORS) {
+      const nodes = document.querySelectorAll(sel);
+      if (!nodes.length) continue;
+      const b = Array(64).fill(null);
+      let n = 0;
+      for (const el of nodes) {
+        const cl = (el.getAttribute('class') || '').split(/\s+/);
+        let sqIdx = -1, pcCode = null;
+        for (const c of cl) {
+          const two = c.match(/^square-([1-8])([1-8])$/);
+          if (two) { sqIdx = (8 - +two[1]) * 8 + (+two[2] - 1); continue; }
+          const one = c.match(/^square-(\d+)$/);
+          if (one && +one[1] < 64) sqIdx = +one[1];
+          const pc = c.match(/^([wb])([prnbqk])$/);
+          if (pc) pcCode = pc[1] + pc[2];
+        }
+        if (sqIdx < 0 && el.parentElement) {
+          const pcl = (el.parentElement.getAttribute('class') || '').split(/\s+/);
+          for (const c of pcl) {
+            const two = c.match(/^square-([1-8])([1-8])$/);
+            if (two) { sqIdx = (8 - +two[1]) * 8 + (+two[2] - 1); break; }
+            const one = c.match(/^square-(\d+)$/);
+            if (one && +one[1] < 64) { sqIdx = +one[1]; break; }
+          }
+        }
+        if (sqIdx >= 0 && sqIdx < 64 && pcCode) {
+          b[sqIdx] = { p: pcCode[1], c: pcCode[0] };
+          n++;
+        }
+      }
+      if (n >= 8) return b;
+    }
+    return null;
+  }
+
+  function readSide() {
+    const sels = [
+      '.clock-player-turn',
+      '[class*="clock-player-turn"]',
+      '[class*="clock"][class*="turn"]'
+    ];
+    for (const sel of sels) {
+      const turn = document.querySelector(sel);
+      if (!turn) continue;
+      const own = turn.className || '';
+      const cl = own + ' ' + [...turn.querySelectorAll('*')].map(x => x.className || '').join(' ');
+      if (/clock-white/.test(cl) && !/clock-black/.test(own)) return 'w';
+      if (/clock-black/.test(cl) && !/clock-white/.test(own)) return 'b';
+    }
+    return null;
+  }
+
+  function readBoard() {
+    const pieces = readPieces();
+    if (!pieces) return null;
+    const side = readSide() || 'w';
+    const ply = document.querySelectorAll('.move-list .node, wc-move-list .node, .vertical-move-list .node, [class*="move-list"] [class*="node"]').length;
+    return { state: { b: pieces, side, ep: null, castle: '' }, ply };
+  }
+
+  function squareEl(sq) {
+    const board = document.querySelector('.board, wc-chess-board');
+    if (!board) return null;
+    const rect = board.getBoundingClientRect();
+    let f = sq & 7, r = sq >> 3;
+    if (overlay.isFlipped()) { f = 7 - f; r = 7 - r; }
+    const size = rect.width / 8;
+    const x = rect.left + (f + 0.5) * size;
+    const y = rect.top + (r + 0.5) * size;
+    return document.elementFromPoint(x, y);
+  }
+
+  function detectOurSide() {
+    const bc = document.body.className || '';
+    if (/playing-black|orientation-black|black-at-bottom/.test(bc)) return 'b';
+    for (const s of BOARD_SELECTORS) {
+      const el = document.querySelector(s);
+      if (el && /flipped|orientation-black/.test(el.className || '')) return 'b';
+    }
+    return 'w';
+  }
+
+  let us = detectOurSide();
+  const model = new OpponentModel();
+  const engine = new Engine(DEPTH, MAX_NODES);
+  const probe = new Engine(PM_DEPTH, PM_MAX_NODES);
+
+  let lastKey = '';
+  let lastPlayTs = 0;
+  const PLAY_COOLDOWN = 2000;
+  let lastSide = null, sideStart = 0, hisElapsed = 0;
+  let premoveTimers = [];
+  let ourCastleRights = { K: true, A: true, H: true };
+  let lastPly = -1;
+
+  function uciToIdx(uci) {
+    const file = uci.charCodeAt(0) - 97;
+    const rank = parseInt(uci[1], 10);
+    return (8 - rank) * 8 + file;
+  }
+
+  async function remoteBestMove(snap) {
+    try {
+      const r = await fetch(HIRAKU_API + '/move', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          board: snap.state.b,
+          side: snap.state.side,
+          castle: snap.state.castle || '',
+          depth: 4,
+          max_seconds: 2.0
+        })
+      });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (_) { return null; }
+  }
+
+  setInterval(tick, 300);
+
+  function tick() {
+    const snap = readBoard();
+    if (!snap) { overlay.clear(); return; }
+
+    const detectedUs = detectOurSide();
+    if (detectedUs !== us) {
+      us = detectedUs;
+      lastKey = '';
+      lastPlayTs = 0;
+      lastPly = -1;
+      premoveTimers.forEach(clearTimeout);
+      premoveTimers = [];
+      ourCastleRights = { K: true, A: true, H: true };
+    }
+
+    if (lastPly > 0 && snap.ply === 0) {
+      ourCastleRights = { K: true, A: true, H: true };
+      lastKey = '';
+      lastPlayTs = 0;
+    }
+    lastPly = snap.ply;
+
+    if (snap.state.side !== lastSide) {
+      if (lastSide !== null && lastSide !== us) hisElapsed = Date.now() - sideStart;
+      lastSide = snap.state.side;
+      sideStart = Date.now();
+    }
+
+    if (snap.state.side === us) {
+      const homeRank = us === 'w' ? 7 : 0;
+      const kingSq = homeRank * 8 + 4;
+      const rookA = homeRank * 8 + 0;
+      const rookH = homeRank * 8 + 7;
+      if (snap.state.b[kingSq]?.p !== 'k' || snap.state.b[kingSq]?.c !== us) ourCastleRights.K = false;
+      if (snap.state.b[rookA]?.p !== 'r' || snap.state.b[rookA]?.c !== us) ourCastleRights.A = false;
+      if (snap.state.b[rookH]?.p !== 'r' || snap.state.b[rookH]?.c !== us) ourCastleRights.H = false;
+      let c = '';
+      if (ourCastleRights.K) c += us === 'w' ? 'K' : 'k';
+      if (ourCastleRights.A) c += us === 'w' ? 'Q' : 'q';
+      snap.state.castle = c;
+
+      premoveTimers.forEach(clearTimeout);
+      premoveTimers = [];
+      if (Date.now() - lastPlayTs < PLAY_COOLDOWN) return;
+      lastPlayTs = Date.now();
+      overlay.clear();
+      playOurTurn(snap);
+    } else {
+      const key = boardKey(snap.state.b, snap.state.side, snap.state.ep, snap.state.castle);
+      if (key === lastKey) return;
+      lastKey = key;
+      overlay.attach();
+      overlay.clear();
+      feedModel(snap);
+      doPremove(snap);
+    }
+  }
+
+  function feedModel(snap) {
+    probe.oppModel = model;
+    const moves = genMoves(snap.state);
+    let bestScore = -Infinity;
+    for (const m of moves) {
+      const child = applyMove(snap.state, m);
+      const s = -probe.search(child, 3, -Infinity, Infinity, 1);
+      if (s > bestScore) bestScore = s;
+    }
+    model.observe({ elapsedMs: hisElapsed, hisBestScore: bestScore, ply: snap.ply });
+  }
+
+  async function playOurTurn(snap) {
+    overlay.clear();
+    let chosen;
+    const remote = await remoteBestMove(snap);
+    if (remote && remote.uci) {
+      chosen = { from: uciToIdx(remote.uci.slice(0, 2)), to: uciToIdx(remote.uci.slice(2, 4)) };
+    } else {
+      const result = engine.bestMove(snap.state, model);
+      if (!result || !result.top.length) return;
+      chosen = maybeDropSecond(result.top).move;
+    }
+    overlay.arrow(chosen.from, chosen.to, '#57d06b');
+    const legal = genMoves(snap.state);
+    const forced = legal.length === 1 ||
+      (legal.length === 2 && legal[0].from === legal[1].from && legal[0].to === legal[1].to);
+    const t = thinkTime({ isForced: forced, ply: snap.ply, model });
+    setTimeout(() => {
+      const a = squareEl(chosen.from), b = squareEl(chosen.to);
+      if (!a || !b) return;
+      humanTap(a);
+      setTimeout(() => humanTap(b), 90 + Math.random() * 70);
+    }, t);
+  }
+
+  function doPremove(snap) {
+    probe.oppModel = model;
+    const hisBest = probe.bestMove(snap.state, model);
+    if (!hisBest || !hisBest.top.length) return;
+    const predicted = hisBest.top[0].move;
+    const after = applyMove(snap.state, predicted);
+    const ours = engine.bestMove(after, model);
+    if (!ours || !ours.top.length) return;
+    const pm = ours.top[0].move;
+    overlay.arrow(pm.from, pm.to, '#f0b040', { dashed: true });
+    const a = squareEl(pm.from), b = squareEl(pm.to);
+    if (!a || !b) return;
+    const t1 = setTimeout(() => {
+      if (readSide() === us) return;
+      humanTap(a);
+      const t2 = setTimeout(() => {
+        if (readSide() === us) return;
+        humanTap(b);
+      }, 100 + Math.random() * 90);
+      premoveTimers.push(t2);
+    }, 170 + Math.random() * 200);
+    premoveTimers.push(t1);
+  }
+
+})();
